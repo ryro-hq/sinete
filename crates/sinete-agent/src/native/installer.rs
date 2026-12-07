@@ -44,6 +44,9 @@ pub enum InstallError {
     /// The store cannot be read.
     #[error("cannot read the operating system's certificate store")]
     Read,
+    /// The macOS token driver is unavailable to its hosting app.
+    #[error("the macOS token extension is not enabled")]
+    MacOsExtensionDisabled,
     /// The store refused a change.
     #[error("the operating system's certificate store refused the change")]
     Change,
@@ -59,8 +62,8 @@ pub enum InstallError {
 /// setting or a root.
 pub trait Installer: Send + Sync + 'static {
     /// Whether the operating system's component that serves the
-    /// certificates is there (the Windows provider is registered, the macOS
-    /// extension is enabled). When it is not, the engine installs nothing
+    /// certificates is there (the Windows provider is registered).
+    /// When it is not, the engine installs nothing
     /// and reports [`NativeState::ComponentMissing`](crate::ipc::protocol::NativeState).
     /// The default is `true`.
     fn component_ready(&self) -> bool {

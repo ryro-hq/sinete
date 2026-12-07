@@ -15,7 +15,7 @@ use tokio::time;
 
 use super::broker::{BrokerCertificate, Gateway, GatewayError, GatewaySign};
 use super::confirm::Confirm;
-use super::installer::{Certificate, InstallError, Installer};
+use super::installer::{Certificate, InstallError, InstalledCertificate, Installer};
 use super::peer;
 use super::vault::{BoxFuture, NativeVault};
 use crate::ipc::protocol::{
@@ -75,6 +75,9 @@ pub enum SyncError {
     /// The operating system's store failed.
     #[error("the operating system's certificate store failed")]
     Store,
+    /// The macOS extension is unavailable. Check again soon after the OS discovers it.
+    #[error("the macOS token extension is not enabled")]
+    MacOsExtensionDisabled,
 }
 
 struct Active {
@@ -266,10 +269,11 @@ impl Native {
 
     async fn run(self: Arc<Self>) {
         loop {
-            if let Err(SyncError::NoSession | SyncError::Ended(_)) = self.sync_now().await {
-                return;
-            }
-            let wait = self.timing.interval + jitter(self.timing.jitter);
+            let wait = match self.sync_now().await {
+                Err(SyncError::NoSession | SyncError::Ended(_)) => return,
+                Err(SyncError::MacOsExtensionDisabled) => Duration::from_secs(5),
+                _ => self.timing.interval + jitter(self.timing.jitter),
+            };
             tokio::select! {
                 () = time::sleep(wait) => {}
                 () = self.wake.notified() => {}
@@ -339,7 +343,7 @@ impl Native {
             // certificates in the store that would fail to sign.
             return self.withhold(&mut state, NativeState::ComponentMissing);
         }
-        let installed = self.installer.installed().map_err(|_| SyncError::Store)?;
+        let installed = self.installed(&mut state, list)?;
         let today = now();
         let wanted: Vec<(&NativeCertificate, Certificate)> = list
             .certificates
@@ -394,7 +398,9 @@ impl Native {
         state.ready = list
             .certificates
             .iter()
-            .filter(|listed| current.contains(&listed.id))
+            .filter(|listed| {
+                wanted_ids.contains(listed.id.as_str()) && current.contains(&listed.id)
+            })
             .cloned()
             .collect();
         let info = NativeInfo {
@@ -415,6 +421,30 @@ impl Native {
         };
         self.set_info(&mut state, info);
         Ok(report)
+    }
+
+    fn installed(
+        &self,
+        state: &mut State,
+        list: &NativeList,
+    ) -> Result<Vec<InstalledCertificate>, SyncError> {
+        match self.installer.installed() {
+            Ok(items) => Ok(items),
+            Err(InstallError::MacOsExtensionDisabled) => {
+                state.ready.clear();
+                self.set_info(
+                    state,
+                    NativeInfo {
+                        state: NativeState::MacOsExtensionDisabled,
+                        certificates: Vec::new(),
+                        organization: list.organization.as_deref().and_then(clean_name),
+                        person: list.person.as_deref().and_then(clean_name),
+                    },
+                );
+                Err(SyncError::MacOsExtensionDisabled)
+            }
+            Err(_) => Err(SyncError::Store),
+        }
     }
 
     fn write_record(&self, ids: &BTreeSet<String>) {
