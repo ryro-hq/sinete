@@ -67,7 +67,14 @@ because its agent has no usage, notices or pause yet. What the person sees:
   default browser by itself (and with *Abrir Sinete*; *Copiar código* copies
   the code). A refused or expired code returns here with a message.
 - *Paired*: organization and person, whether the computer is released, and
-  the authorized certificates by name and expiry.
+  the authorized certificates by name and expiry. Each certificate says where
+  it stands: installed, waiting for the person to confirm their identity, or
+  not installed and why. If the same certificate already exists outside Sinete
+  in the Windows Personal store, its row asks the person to consult their
+  administrator before removing the local copy. This also applies to a copy
+  without a private key. For other installation failures, the row asks the
+  person to contact the administrator if the problem persists. The agent
+  retries on the next sync and logs a warning when a problem appears or changes.
 - *Ended*: an expired or revoked session returns to pairing. Signing out
   removes the installed certificates from the user's store.
 

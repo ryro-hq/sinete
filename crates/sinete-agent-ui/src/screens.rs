@@ -17,8 +17,8 @@ use iced::widget::{
 };
 use iced::{Alignment, Color, Element, Font, Length, Padding};
 use sinete_agent::ipc::protocol::{
-    AccessPath, CertificateKind, CertificateSummary, ConfirmRequest, NativeState, NoticeLevel,
-    PickRequest, UsageEntry, UserInfo,
+    AccessPath, CertificateKind, CertificateSummary, ConfirmRequest, NativeCertificateInfo,
+    NativeInstallProblem, NativeState, NoticeLevel, PickRequest, UsageEntry, UserInfo,
 };
 
 use crate::app::{App, Connection, Login, Message, Screen};
@@ -85,8 +85,10 @@ pub(crate) struct CertificateLine {
     pub(crate) label: String,
     /// "válido até 31/12/2026".
     pub(crate) expires: String,
-    /// Installed, installing or waiting for the person.
-    pub(crate) status: Option<(String, Tone)>,
+    /// Installed, not installed (and why) or waiting for the person.
+    pub(crate) status: (&'static str, Tone),
+    /// Next step for this certificate, when installation failed.
+    pub(crate) hint: Option<&'static str>,
 }
 
 /// Everything the released page says, before it is drawn.
@@ -124,7 +126,8 @@ impl Released {
         for line in &self.certificates {
             texts.push(line.label.clone());
             texts.push(line.expires.clone());
-            texts.extend(line.status.as_ref().map(|(text, _)| text.clone()));
+            texts.push(line.status.0.to_owned());
+            texts.extend(line.hint.map(str::to_owned));
         }
         texts.push(self.session.clone());
         texts
@@ -762,8 +765,9 @@ impl App {
                     label(line.expires.clone(), 12.0, REGULAR, theme::MUTED),
                 ]
                 .spacing(3);
-                if let Some((status, tone)) = &line.status {
-                    entry = entry.push(label(status.clone(), 12.0, SEMIBOLD, tone.color()));
+                entry = entry.push(label(line.status.0, 12.0, SEMIBOLD, line.status.1.color()));
+                if let Some(hint) = line.hint {
+                    entry = entry.push(label(hint, 12.0, REGULAR, theme::TEXT_SOFT));
                 }
                 certificates = certificates.push(entry);
             }
@@ -873,6 +877,36 @@ impl App {
         )
     }
 
+    fn certificate_line(&self, certificate: &NativeCertificateInfo) -> CertificateLine {
+        let s = self.strings();
+        let (status, hint) = match (
+            certificate.ready,
+            certificate.installed,
+            certificate.problem,
+        ) {
+            (false, _, _) => ((s.native_cert_confirm, Tone::Warn), None),
+            (true, true, _) => ((s.native_cert_installed, Tone::Ok), None),
+            (true, false, Some(NativeInstallProblem::LocalCopy)) => (
+                (s.native_cert_local_copy, Tone::Warn),
+                Some(s.native_local_copy_hint),
+            ),
+            (true, false, _) => (
+                (s.native_cert_failed, Tone::Bad),
+                Some(s.native_failed_hint),
+            ),
+        };
+        CertificateLine {
+            label: certificate.label.clone(),
+            expires: strings::fill(
+                s.native_cert_expires,
+                "date",
+                &clock::unix_date(self.lang, certificate.not_after_unix),
+            ),
+            status,
+            hint,
+        }
+    }
+
     /// What the released page says, from the state the agent reported.
     pub(crate) fn released(&self, now: Instant) -> Released {
         let s = self.strings();
@@ -909,19 +943,7 @@ impl App {
                 native
                     .certificates
                     .iter()
-                    .map(|certificate| CertificateLine {
-                        label: certificate.label.clone(),
-                        expires: strings::fill(
-                            s.native_cert_expires,
-                            "date",
-                            &clock::unix_date(self.lang, certificate.not_after_unix),
-                        ),
-                        status: Some(match (certificate.ready, certificate.installed) {
-                            (false, _) => (s.native_cert_confirm.to_owned(), Tone::Warn),
-                            (true, true) => (s.native_cert_installed.to_owned(), Tone::Ok),
-                            (true, false) => (s.native_cert_installing.to_owned(), Tone::Quiet),
-                        }),
-                    })
+                    .map(|certificate| self.certificate_line(certificate))
                     .collect()
             });
         Released {

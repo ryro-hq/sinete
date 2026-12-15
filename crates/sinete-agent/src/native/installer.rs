@@ -47,6 +47,9 @@ pub enum InstallError {
     /// The store refused a change.
     #[error("the operating system's certificate store refused the change")]
     Change,
+    /// The same certificate is already in the person's store outside Sinete.
+    #[error("the personal store already contains this certificate outside Sinete")]
+    LocalCopy,
 }
 
 /// Puts the organization's certificates into the operating system and takes
@@ -81,6 +84,8 @@ pub trait Installer: Send + Sync + 'static {
     /// # Errors
     ///
     /// [`InstallError::Change`] if the store refused.
+    /// [`InstallError::LocalCopy`] if the person already holds the same
+    /// certificate outside Sinete.
     fn install(&self, certificate: &Certificate) -> Result<(), InstallError>;
 
     /// Removes the certificate with `id`, with its intermediates that no
@@ -100,6 +105,7 @@ pub struct MemoryInstaller {
     items: Mutex<Vec<Certificate>>,
     refuse: Mutex<bool>,
     component_missing: Mutex<bool>,
+    local_copies: Mutex<Vec<Vec<u8>>>,
 }
 
 impl fmt::Debug for MemoryInstaller {
@@ -122,8 +128,7 @@ impl MemoryInstaller {
     pub fn holding(certificates: Vec<Certificate>) -> Self {
         Self {
             items: Mutex::new(certificates),
-            refuse: Mutex::new(false),
-            component_missing: Mutex::new(false),
+            ..Self::default()
         }
     }
 
@@ -155,6 +160,18 @@ impl MemoryInstaller {
         }
     }
 
+    /// Makes the store hold `leaf` (the DER of a certificate) with a key of
+    /// the person's own, or stop holding it: what a computer looks like
+    /// where the certificate was installed before Sinete.
+    pub fn hold_local_copy(&self, leaf: &[u8], held: bool) {
+        if let Ok(mut copies) = self.local_copies.lock() {
+            copies.retain(|copy| copy != leaf);
+            if held {
+                copies.push(leaf.to_vec());
+            }
+        }
+    }
+
     /// Makes every later change fail (or work again): the store "refuses".
     pub fn refuse_changes(&self, refuse: bool) {
         if let Ok(mut flag) = self.refuse.lock() {
@@ -168,6 +185,15 @@ impl MemoryInstaller {
 
     fn refusing(&self) -> bool {
         self.refuse.lock().map_or(true, |flag| *flag)
+    }
+
+    fn holds_local_copy(&self, certificate: &Certificate) -> bool {
+        let Some(leaf) = certificate.chain.first() else {
+            return false;
+        };
+        self.local_copies
+            .lock()
+            .is_ok_and(|copies| copies.contains(leaf))
     }
 }
 
@@ -190,6 +216,9 @@ impl Installer for MemoryInstaller {
     fn install(&self, certificate: &Certificate) -> Result<(), InstallError> {
         if self.refusing() {
             return Err(InstallError::Change);
+        }
+        if self.holds_local_copy(certificate) {
+            return Err(InstallError::LocalCopy);
         }
         let mut items = self.items().map_err(|_| InstallError::Change)?;
         items.retain(|item| item.id != certificate.id);

@@ -6,7 +6,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use sinete_ksp::{CertificateStore, ClientIdentity, PipeServer};
+use sinete_ksp::{CertificateStore, ClientIdentity, PipeServer, StoreError};
 use tokio::sync::Semaphore;
 
 use super::broker::{Broker, MAX_BROKER_CONNECTIONS};
@@ -49,6 +49,14 @@ impl Default for WindowsInstaller {
     }
 }
 
+/// Maps the personal store's ownership conflict to an actionable problem.
+fn install_error(error: StoreError) -> InstallError {
+    match error {
+        StoreError::Occupied => InstallError::LocalCopy,
+        _ => InstallError::Change,
+    }
+}
+
 impl Installer for WindowsInstaller {
     fn component_ready(&self) -> bool {
         self.marker.as_ref().is_none_or(|marker| marker.is_dir())
@@ -69,7 +77,7 @@ impl Installer for WindowsInstaller {
     fn install(&self, certificate: &Certificate) -> Result<(), InstallError> {
         self.store
             .install(&certificate.id, &certificate.label, &certificate.chain)
-            .map_err(|_| InstallError::Change)
+            .map_err(install_error)
     }
 
     fn remove(&self, id: &str) -> Result<(), InstallError> {
@@ -180,6 +188,14 @@ mod tests {
             path: path.into(),
             sha256: "a".repeat(64),
             publisher: publisher.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn a_certificate_held_with_another_key_is_told_apart_from_a_refusal() {
+        assert_eq!(install_error(StoreError::Occupied), InstallError::LocalCopy);
+        for other in [StoreError::Read, StoreError::Change, StoreError::Rollback] {
+            assert_eq!(install_error(other), InstallError::Change);
         }
     }
 

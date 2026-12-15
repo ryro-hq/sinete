@@ -1,6 +1,6 @@
 //! [`Native`]: keeps the operating system's store equal to the Vault's list.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -19,7 +19,8 @@ use super::installer::{Certificate, InstallError, Installer};
 use super::peer;
 use super::vault::{BoxFuture, NativeVault};
 use crate::ipc::protocol::{
-    CertificateId, Event, NativeCertificateInfo, NativeInfo, NativeState, SessionEndReason,
+    CertificateId, Event, NativeCertificateInfo, NativeInfo, NativeInstallProblem, NativeState,
+    SessionEndReason,
 };
 use crate::portal::{NativeCertificate, NativeError, NativeList, SignInput, clean_name};
 use crate::store::Record;
@@ -96,6 +97,9 @@ struct State {
     /// The certificates that are installed and ready: what the broker
     /// offers and signs with.
     ready: Vec<NativeCertificate>,
+    /// The ready certificates the last look could not install, by id: a
+    /// problem is logged when it appears or changes, not at every look.
+    problems: BTreeMap<String, InstallFailure>,
 }
 
 /// The native engine: one per agent. Share it behind an [`Arc`].
@@ -140,6 +144,26 @@ fn jitter(most: Duration) -> Duration {
         return Duration::ZERO;
     }
     most.mul_f64(f64::from(u16::from_be_bytes(bytes)) / f64::from(u16::MAX))
+}
+
+/// The diagnostic kept between syncs so a persistent failure is logged once.
+#[derive(Debug, thiserror::Error, Clone, Copy, PartialEq, Eq)]
+enum InstallFailure {
+    #[error("the personal store already contains this certificate outside Sinete")]
+    LocalCopy,
+    #[error("cannot write the record of installed certificates")]
+    Record,
+    #[error("the certificate could not be installed or used here")]
+    Failed,
+}
+
+impl InstallFailure {
+    fn problem(self) -> NativeInstallProblem {
+        match self {
+            Self::LocalCopy => NativeInstallProblem::LocalCopy,
+            Self::Record | Self::Failed => NativeInstallProblem::Failed,
+        }
+    }
 }
 
 /// The installer's form of a listed certificate, or `None` if its chain is
@@ -196,6 +220,7 @@ impl Native {
                 task: None,
                 info: off(),
                 ready: Vec::new(),
+                problems: BTreeMap::new(),
             }),
             wake: Notify::new(),
         })
@@ -371,6 +396,7 @@ impl Native {
     fn withhold(&self, state: &mut State, reason: NativeState) -> Result<SyncReport, SyncError> {
         let removed = self.remove_everything();
         state.ready.clear();
+        state.problems.clear();
         self.set_info(
             state,
             NativeInfo {
@@ -441,6 +467,7 @@ impl Native {
         let mut current = held.clone();
         current.extend(self.record.read());
         let mut usable = held.clone();
+        let mut problems: BTreeMap<String, InstallFailure> = BTreeMap::new();
         let mut added_labels: Vec<&str> = Vec::new();
         let mut removed_labels: Vec<&str> = Vec::new();
         // The new certificates first, so a renewal never leaves a gap.
@@ -448,26 +475,17 @@ impl Native {
             if held.contains(&listed.id) {
                 continue;
             }
-            // Recorded before it is installed, and only installed if the
-            // record was written: a crash in between is cleaned up at the
-            // next start, and nothing may be in the store that the record
-            // does not name.
-            let was_recorded = !current.insert(listed.id.clone());
-            if !self.write_record(&current) {
-                if !was_recorded {
-                    current.remove(&listed.id);
+            match self.install_one(certificate, &mut current) {
+                Ok(()) => {
+                    usable.insert(listed.id.clone());
+                    added_labels.push(listed.label.as_str());
                 }
-                continue;
+                // Kept for the app and the log: a certificate that is not
+                // installed is never shown as on its way.
+                Err(problem) => {
+                    problems.insert(listed.id.clone(), problem);
+                }
             }
-            if self.installer.install(certificate).is_ok() {
-                usable.insert(listed.id.clone());
-                added_labels.push(listed.label.as_str());
-            } else if self.installer.remove(&listed.id).is_ok() {
-                current.remove(&listed.id);
-                self.write_record(&current);
-            }
-            // A removal the system refused leaves the id in the record: part
-            // of the chain may be in the store, and only the id can find it.
         }
         for item in &installed {
             if wanted_ids.contains(item.id.as_str()) {
@@ -500,7 +518,33 @@ impl Native {
             .filter(|listed| wanted_ids.contains(listed.id.as_str()) && usable.contains(&listed.id))
             .cloned()
             .collect();
-        let info = NativeInfo {
+        // A ready certificate that is not installed always has a reason: one
+        // that was never tried (a chain that cannot be read, or past its
+        // end by this computer's clock) failed too.
+        for listed in &list.certificates {
+            if listed.ready && !usable.contains(&listed.id) {
+                let reason = *problems
+                    .entry(listed.id.clone())
+                    .or_insert(InstallFailure::Failed);
+                if state.problems.get(&listed.id) != Some(&reason) {
+                    tracing::warn!(certificate = ?listed.label, %reason, "certificate not installed");
+                }
+            }
+        }
+        let info = Self::ready_info(list, &usable, &problems);
+        state.problems = problems;
+        self.set_info(&mut state, info);
+        Ok(report)
+    }
+
+    /// What the app is shown of a released computer: every listed
+    /// certificate, whether it is in the store and, if not, why.
+    fn ready_info(
+        list: &NativeList,
+        usable: &BTreeSet<String>,
+        problems: &BTreeMap<String, InstallFailure>,
+    ) -> NativeInfo {
+        NativeInfo {
             state: NativeState::Ready,
             certificates: list
                 .certificates
@@ -511,17 +555,49 @@ impl Native {
                     not_after_unix: listed.not_after,
                     ready: listed.ready,
                     installed: usable.contains(&listed.id),
+                    problem: problems
+                        .get(&listed.id)
+                        .copied()
+                        .map(InstallFailure::problem),
                 })
                 .collect(),
             organization: list.organization.as_deref().and_then(clean_name),
             person: list.person.as_deref().and_then(clean_name),
-        };
-        self.set_info(&mut state, info);
-        Ok(report)
+        }
     }
 
-    /// Writes the record; `false` when it could not be written.
-    fn write_record(&self, ids: &BTreeSet<String>) -> bool {
+    /// Puts one wanted certificate in the store, or says why it is not
+    /// there. It is recorded before it is installed, and only installed if
+    /// the record was written: a crash in between is cleaned up at the next
+    /// start, and nothing may be in the store that the record does not name.
+    fn install_one(
+        &self,
+        certificate: &Certificate,
+        current: &mut BTreeSet<String>,
+    ) -> Result<(), InstallFailure> {
+        let was_recorded = !current.insert(certificate.id.clone());
+        if self.record.write(current).is_err() {
+            if !was_recorded {
+                current.remove(&certificate.id);
+            }
+            return Err(InstallFailure::Record);
+        }
+        self.installer.install(certificate).map_err(|error| {
+            // A removal the system refused leaves the id in the record: part
+            // of the chain may be in the store, and only the id can find it.
+            if self.installer.remove(&certificate.id).is_ok() {
+                current.remove(&certificate.id);
+                self.write_record(current);
+            }
+            match error {
+                InstallError::LocalCopy => InstallFailure::LocalCopy,
+                InstallError::Read | InstallError::Change => InstallFailure::Failed,
+            }
+        })
+    }
+
+    /// Persists the remaining ids after cleanup.
+    fn write_record(&self, ids: &BTreeSet<String>) {
         let written = if ids.is_empty() {
             self.record.clear();
             Ok(())
@@ -531,7 +607,6 @@ impl Native {
         if written.is_err() {
             tracing::warn!("cannot write the record of installed certificates");
         }
-        written.is_ok()
     }
 
     /// Everything the record names and the installer holds goes. Ids that
@@ -576,6 +651,7 @@ impl Native {
         }
         let removed = self.remove_everything();
         state.ready.clear();
+        state.problems.clear();
         self.confirm.reset();
         self.set_info(state, off());
         removed

@@ -28,7 +28,7 @@ use crate::ffi;
 use crate::identity::{self, ClientIdentity};
 use crate::scheme::Scheme;
 use crate::server::PipeServer;
-use crate::store::{self, CertificateStore};
+use crate::store::{self, CertificateStore, StoreError};
 use crate::wire::{self, ErrorCode, Request, Response};
 
 /// Only one agent may own the pipe name at a time.
@@ -454,18 +454,38 @@ fn this_process_is_identified_from_the_system() {
 }
 
 #[test]
-fn a_leaf_with_a_foreign_key_binding_survives_install_and_remove() {
+fn a_foreign_leaf_survives_install_and_remove_with_or_without_a_key_binding() {
     let pki = pki();
     let id = random_id();
     let store = CertificateStore::new();
-    store::with_foreign_leaf(&pki.leaf_der, || {
-        assert!(
-            store
-                .install(&id, "Sinete label", std::slice::from_ref(&pki.leaf_der))
-                .is_err()
-        );
-        store.remove(&id).unwrap();
-    });
+    for binding in [
+        None,
+        Some((
+            "Microsoft Software Key Storage Provider",
+            "Existing local key",
+        )),
+    ] {
+        store::with_foreign_leaf(&pki.leaf_der, binding, || {
+            // The refusal names its cause, so the agent can tell the person
+            // instead of retrying in silence.
+            assert_eq!(
+                store.install(&id, "Sinete label", std::slice::from_ref(&pki.leaf_der)),
+                Err(StoreError::Occupied)
+            );
+            // With intermediates too: the leaf is refused before `CA` is touched.
+            assert_eq!(
+                store.install(
+                    &id,
+                    "Sinete label",
+                    &[pki.leaf_der.clone(), pki.ca_der.clone()]
+                ),
+                Err(StoreError::Occupied)
+            );
+            assert!(!store::intermediate_present(&pki.ca_der));
+            assert!(store.installed().unwrap().iter().all(|held| held.id != id));
+            store.remove(&id).unwrap();
+        });
+    }
 }
 
 #[test]

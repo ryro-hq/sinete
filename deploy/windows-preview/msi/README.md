@@ -13,6 +13,15 @@ interactive sign-in. Open an already running app from its tray icon. The Run
 key uses MSI's normal registry rollback and removal. It requires no service,
 scheduled task or stored Windows credential.
 
+If the Windows Personal store already contains the same certificate outside
+Sinete, the app shows “Already on this computer, outside Sinete.” This applies
+with or without a private key. Ask your administrator to check the entry in
+**Manage user certificates** (`certmgr.msc`, Personal → Certificates) and
+whether it is still needed for local use. If the administrator determines it
+can be safely removed, the paired app retries installation at the next sync.
+The app logs the certificate label and installation problem in
+`%LOCALAPPDATA%\Sinete\agent-ui.log` when the problem appears or changes.
+
 Close Sinete from its tray and close Chrome and Edge before an upgrade or
 uninstall. Install the newer MSI over the old one to upgrade. Use
 **Settings → Apps → Installed apps → Sinete → Uninstall** to remove it. Both
