@@ -554,7 +554,7 @@ def replay(port, context, case):
         with context.wrap_socket(connection, server_hostname=HOST) as encrypted:
             try:
                 encrypted.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("ascii") + body)
-            except (BrokenPipeError, ConnectionResetError, ssl.SSLError):
+            except (ConnectionError, ssl.SSLError):
                 pass  # Refused before the whole body was sent; the answer is there.
             response = http.client.HTTPResponse(encrypted, method=case["method"])
             response.begin()
