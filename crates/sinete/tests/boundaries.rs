@@ -19,7 +19,8 @@
 //! 7. The routes the vault and the console register are the routes of
 //!    `sinete_core::routes`, in both directions (see [`route_disagreements`]).
 //! 8. The vault and the console read only the request headers the gateway
-//!    forwards to them, class by class (see [`header_problems`]).
+//!    forwards to them, class by class, and function by function where one
+//!    file serves classes with different headers (see [`header_problems`]).
 //!
 //! All dependency kinds count the same: normal, build and dev. Today no
 //! workspace crate has a build or dev dependency on another workspace crate,
@@ -30,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use sinete_core::routes::{Class, Method, ROUTES, Route, Segment, Upstream};
+use sinete_core::routes::{Class, Cookie, Method, ROUTES, Route, Segment, Upstream};
 
 const APACHE: &str = "Apache-2.0";
 const AGPL: &str = "AGPL-3.0-only";
@@ -1350,12 +1351,9 @@ const HEADER_READERS: &[(&str, &[Class])] = &[
         "crates/sinete-vault/src/custody/login_passkeys_http.rs",
         &[Class::Login],
     ),
-    // `POST /devices` and the agent's calls. Cookie is read for both: the
-    // agent's calls are refused when they have one.
-    (
-        "crates/sinete-vault/src/custody/login_pairing_http.rs",
-        &[Class::Login, Class::Machine],
-    ),
+    // `POST /devices`, the agent's calls and discovery. The classes have
+    // different headers, so each reading function is in HEADER_READING_FUNCTIONS.
+    (PAIRING, &[Class::Login, Class::Machine, Class::Discovery]),
     ("crates/sinete-vault/src/login/session.rs", &[Class::Login]),
     (
         "crates/sinete-site/src/auth.rs",
@@ -1365,6 +1363,22 @@ const HEADER_READERS: &[(&str, &[Class])] = &[
         "crates/sinete-site/src/http.rs",
         &[Class::Page, Class::Download],
     ),
+];
+
+/// The file of `POST /devices`, the agent's calls and discovery.
+const PAIRING: &str = "crates/sinete-vault/src/custody/login_pairing_http.rs";
+
+/// In a file of [`HEADER_READERS`] whose classes have different headers, the
+/// functions that read a header and the classes whose requests reach each. A
+/// read in any other function of such a file fails, so a handler of one class
+/// cannot read what the gateway forwards only to another.
+const HEADER_READING_FUNCTIONS: &[(&str, &str, &[Class])] = &[
+    // The guard of the agent's calls. It reads Cookie to refuse it.
+    (PAIRING, "machine_guard", &[Class::Machine]),
+    // Called for the form and the agent's calls; the Console's internal call
+    // to the devices lookup is no request the gateway sends.
+    (PAIRING, "has_media_type", &[Class::Login, Class::Machine]),
+    (PAIRING, "client_address", &[Class::Login, Class::Machine]),
 ];
 
 /// Reads that are not of a request the gateway sends, as `(path, argument)`.
@@ -1383,13 +1397,14 @@ const OTHER_HEADER_READS: &[(&str, &str)] = &[
 /// writes its own.
 const FRAMING: &[&str] = &["content-length", "transfer-encoding"];
 
-/// The arguments that name a header in the reads of `text`.
+/// The arguments that name a header in the reads of `text`, each with the
+/// offset of the read.
 ///
 /// `get_all` and an argument `header::NAME` belong to header maps only. Other
 /// maps have `get`, `contains_key` and an index too, so those count when they
 /// are called on something named `headers` or name a header no other map would
 /// hold. A map under another name with a name built at run time is not found.
-fn header_arguments(text: &str) -> Vec<&str> {
+fn header_arguments(text: &str) -> Vec<(usize, &str)> {
     let mut found = Vec::new();
     for call in [".get(", ".get_all(", ".contains_key("] {
         for (at, _) in text.match_indices(call) {
@@ -1406,28 +1421,60 @@ fn header_arguments(text: &str) -> Vec<&str> {
                 || argument.starts_with("\"x-")
                 || argument.starts_with("\"sec-")
             {
-                found.push(argument);
+                found.push((at, argument));
             }
         }
     }
     for (at, call) in text.match_indices("single_header(") {
         if !text[..at].ends_with("fn ") {
             let arguments = arguments(&text[at + call.len()..]).unwrap_or_default();
-            found.push(arguments.get(1).copied().unwrap_or("single_header"));
+            found.push((at, arguments.get(1).copied().unwrap_or("single_header")));
         }
     }
     for index in ["headers[", "headers()["] {
         for (at, _) in text.match_indices(index) {
             let rest = &text[at + index.len()..];
-            found.push(rest.split(']').next().unwrap_or(rest));
+            found.push((at, rest.split(']').next().unwrap_or(rest)));
         }
     }
     for whole in ["headers.iter()", "headers().iter()", "TypedHeader"] {
-        if text.contains(whole) {
-            found.push(whole);
+        if let Some(at) = text.find(whole) {
+            found.push((at, whole));
         }
     }
     found
+}
+
+/// The name of the function whose code holds offset `at` of `text`: the last
+/// `fn name` before it outside a comment. Code before every function has none.
+fn enclosing_function(text: &str, at: usize) -> Option<&str> {
+    text[..at].rmatch_indices("fn ").find_map(|(start, _)| {
+        let line_start = text[..start].rfind('\n').map_or(0, |line| line + 1);
+        let before = text[..start].chars().next_back();
+        if text[line_start..start].trim_start().starts_with("//")
+            || before.is_some_and(|c| c.is_alphanumeric() || c == '_')
+        {
+            return None;
+        }
+        let name = text[start + 3..]
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .next()
+            .filter(|name| !name.is_empty())?;
+        Some(name)
+    })
+}
+
+/// Whether the classes of a file forward different headers.
+fn mixed(classes: &[Class]) -> bool {
+    classes
+        .windows(2)
+        .any(|pair| pair[0].headers() != pair[1].headers())
+}
+
+/// Whether `class` may read header `name`: the gateway forwards it, or the
+/// class refuses it and the read is how the upstream refuses it too.
+fn may_read(class: Class, name: &str) -> bool {
+    class.headers().contains(&name) || (name == "cookie" && class.cookie() == Cookie::Refuse)
 }
 
 /// The header an argument names, in lower case.
@@ -1456,24 +1503,38 @@ fn header_problems(sources: &Sources) -> Vec<String> {
             .filter(|(path, _)| path == file)
             .map(|(_, argument)| *argument)
             .collect();
-        for argument in header_arguments(text) {
-            if let Some(at) = excused.iter().position(|excuse| *excuse == argument) {
-                excused.remove(at);
+        for (at, argument) in header_arguments(text) {
+            if let Some(excuse) = excused.iter().position(|excuse| *excuse == argument) {
+                excused.remove(excuse);
                 continue;
             }
             let Some(name) = header_name(text, argument) else {
                 problems.push(format!("{file}: cannot tell which header {argument} is"));
                 continue;
             };
-            let Some(classes) = classes else {
+            let Some(mut classes) = classes else {
                 problems.push(format!("{file}: reads {name} and is not in HEADER_READERS"));
                 continue;
             };
-            let forwarded = classes
-                .iter()
-                .any(|class| class.headers().contains(&name.as_str()));
+            let mut reader = String::from(file.as_str());
+            if mixed(classes) {
+                let function = enclosing_function(text, at);
+                let listed = HEADER_READING_FUNCTIONS
+                    .iter()
+                    .find(|(path, listed, _)| path == file && Some(*listed) == function);
+                let Some((_, function, own)) = listed else {
+                    let function = function.unwrap_or("code outside a function");
+                    problems.push(format!(
+                        "{file}: {function} reads {name} and is not in HEADER_READING_FUNCTIONS"
+                    ));
+                    continue;
+                };
+                classes = *own;
+                reader = format!("{file}: {function}");
+            }
+            let forwarded = classes.iter().any(|class| may_read(*class, &name));
             if !forwarded && !FRAMING.contains(&name.as_str()) {
-                problems.push(format!("{file}: {name} is not forwarded to {classes:?}"));
+                problems.push(format!("{reader}: {name} is not forwarded to {classes:?}"));
             }
         }
     }
@@ -1493,6 +1554,50 @@ fn upstreams_read_only_their_class_headers() {
             "{file} reads no header; remove it from HEADER_READERS"
         );
     }
+    for (file, function, classes) in HEADER_READING_FUNCTIONS {
+        let own = HEADER_READERS.iter().find(|(path, _)| path == file);
+        assert!(
+            own.is_some_and(|(_, own)| mixed(own) && classes.iter().all(|c| own.contains(c))),
+            "{file}: {function} has classes its file is not listed with"
+        );
+        let text = all.iter().find(|(path, _)| path == file);
+        let reads = text.is_some_and(|(_, text)| {
+            header_arguments(text)
+                .iter()
+                .any(|(at, _)| enclosing_function(text, *at) == Some(*function))
+        });
+        assert!(
+            reads,
+            "{file}: {function} reads no header; remove it from HEADER_READING_FUNCTIONS"
+        );
+    }
+}
+
+#[test]
+fn a_handler_reads_only_the_headers_of_its_class() {
+    let problems = |text: &str| header_problems(&vec![(PAIRING.into(), text.into())]);
+    // Discovery gets Host and Accept only, though the file serves the form too.
+    assert_eq!(
+        problems("async fn discover(headers: HeaderMap) {\n    headers.get(header::COOKIE);\n}"),
+        [format!(
+            "{PAIRING}: discover reads cookie and is not in HEADER_READING_FUNCTIONS"
+        )]
+    );
+    // A function is found past comments and nested blocks, not by a word in one.
+    let commented =
+        "fn machine_guard() {\n    // the fn helper\n    if x { headers.get(header::ACCEPT); }\n}";
+    assert!(problems(commented).is_empty(), "{:?}", problems(commented));
+    // The agent's calls may read Cookie, to refuse it, and nothing they lack.
+    assert!(problems("fn machine_guard() { headers.contains_key(header::COOKIE) }").is_empty());
+    assert_eq!(
+        problems("fn machine_guard() { headers.get(\"x-sinete-workspace\") }"),
+        [format!(
+            "{PAIRING}: machine_guard: x-sinete-workspace is not forwarded to [Machine]"
+        )]
+    );
+    assert_eq!(problems("headers.get(header::ACCEPT)").len(), 1);
+    assert_eq!(enclosing_function("fn a() {} fn b() { x }", 19), Some("b"));
+    assert_eq!(enclosing_function("x", 0), None);
 }
 
 #[test]
