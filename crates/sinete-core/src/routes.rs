@@ -539,3 +539,85 @@ pub fn find(method: &str, target: &[u8]) -> Option<&'static Route> {
             && route.matches_path(path)
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Class, Media, Method, Query, ROUTES, Route, Segment};
+
+    /// Whether one text can match both segments. Two literals must be equal and
+    /// a literal must fit the other segment; two grammars are taken to share a
+    /// text, which can only find too much.
+    fn segments_meet(left: Segment, right: Segment) -> bool {
+        match (left, right) {
+            (Segment::Lit(left), Segment::Lit(right)) => left == right,
+            (Segment::Lit(text), other) | (other, Segment::Lit(text)) => {
+                other.matches(text.as_bytes())
+            }
+            _ => true,
+        }
+    }
+
+    /// Whether one request can match both routes. The query never tells two
+    /// routes apart: every route takes a request without one.
+    fn routes_meet(left: &Route, right: &Route) -> bool {
+        left.methods
+            .iter()
+            .any(|method| right.methods.contains(method))
+            && left.path.len() == right.path.len()
+            && left
+                .path
+                .iter()
+                .zip(right.path)
+                .all(|(left, right)| segments_meet(*left, *right))
+    }
+
+    /// `find` gives the first route that matches, so the order of the table
+    /// must not matter.
+    #[test]
+    fn no_request_matches_two_routes() {
+        for (index, left) in ROUTES.iter().enumerate() {
+            for right in ROUTES.iter().skip(index + 1) {
+                assert!(
+                    !routes_meet(left, right),
+                    "{} and {} can match one request",
+                    left.id,
+                    right.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn routes_that_share_a_request_are_found() {
+        const GET: &[Method] = &[Method::Get];
+        let route = |methods, path| Route {
+            id: "test",
+            methods,
+            path,
+            query: Query::None,
+            media: Media::None,
+            class: Class::Page,
+        };
+        let hex = route(GET, &[Segment::Lit("a"), Segment::HexUuid]);
+        let token = route(
+            &[Method::Head, Method::Get],
+            &[Segment::Lit("a"), Segment::Token { min: 1, max: 9 }],
+        );
+        let post = route(&[Method::Post], &[Segment::Lit("a"), Segment::HexUuid]);
+        assert!(routes_meet(
+            &hex,
+            &route(GET, &[Segment::Lit("a"), Segment::Lit("b")])
+        ));
+        assert!(routes_meet(&hex, &token));
+        assert!(!routes_meet(
+            &hex,
+            &route(GET, &[Segment::Lit("a"), Segment::Lit("g")])
+        ));
+        assert!(!routes_meet(&hex, &post));
+        assert!(!routes_meet(&hex, &route(GET, &[Segment::Lit("a")])));
+        assert!(!routes_meet(
+            &hex,
+            &route(GET, &[Segment::Lit("b"), Segment::HexUuid])
+        ));
+    }
+}
