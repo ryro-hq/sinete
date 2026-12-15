@@ -29,9 +29,25 @@ const MAPS: [(&str, &[Class]); 5] = [
     ("$console_route", &[Class::Page, Class::Download]),
 ];
 
-/// The only map besides the route maps that reads the target. It decides on the
-/// media type of a route that is already chosen.
-const MEDIA_MAP: &str = "$login_media_allowed";
+/// The maps besides the route maps that read the target. One decides on the
+/// media type of a route that is already chosen, the other on the form of the
+/// request line. Neither can make a route.
+const OTHER_MAPS: [&str; 2] = ["$login_media_allowed", "$origin_form"];
+
+/// NGINX variables that hold the target or a part of it. `arg_` starts a name.
+const TARGET_VARIABLES: [&str; 8] = [
+    "request",
+    "request_uri",
+    "uri",
+    "document_uri",
+    "args",
+    "query_string",
+    "is_args",
+    "request_filename",
+];
+
+/// Directives that change the target or serve a file for it.
+const TARGET_DIRECTIVES: [&str; 4] = ["rewrite ", "try_files ", "alias ", "root "];
 
 /// The locations, which the replayed cases cover. Another one could serve a
 /// route that is in no map.
@@ -53,6 +69,18 @@ struct Map<'a> {
     source: &'a str,
     variable: &'a str,
     lines: Vec<&'a str>,
+}
+
+/// Whether `text` names an NGINX variable that holds the target. `${NAME}` is
+/// filled in before NGINX starts and is not one.
+fn reads_target(text: &str) -> bool {
+    text.split('$').skip(1).any(|after| {
+        let name: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        TARGET_VARIABLES.contains(&name.as_str()) || name.starts_with("arg_")
+    })
 }
 
 fn template() -> String {
@@ -118,11 +146,15 @@ fn repeat(pattern: &mut Pattern<'_>) -> Result<(usize, usize), String> {
 /// Texts the pattern accepts up to its end or the `)` of its group. Every
 /// alternative is written out. A class gives its character number `pick`, so a
 /// caller that tries every `pick` has seen every character.
-fn texts(pattern: &mut Pattern<'_>, pick: usize) -> Result<Vec<String>, String> {
+///
+/// `depth` counts the groups around. NGINX anchors `^` and `$` to the first and
+/// the last alternative only, so an alternative outside every group is refused.
+fn texts(pattern: &mut Pattern<'_>, pick: usize, depth: usize) -> Result<Vec<String>, String> {
     let mut done = Vec::new();
     let mut current = vec![String::new()];
     while let Some(next) = pattern.next_if(|c| *c != ')') {
         let atom = match next {
+            '|' if depth == 0 => return Err("a top-level alternative".into()),
             '|' => {
                 done.append(&mut current);
                 current.push(String::new());
@@ -132,7 +164,7 @@ fn texts(pattern: &mut Pattern<'_>, pick: usize) -> Result<Vec<String>, String> 
                 if pattern.next() != Some('?') || pattern.next() != Some(':') {
                     return Err("a group that is not (?:...)".into());
                 }
-                let inner = texts(pattern, pick)?;
+                let inner = texts(pattern, pick, depth + 1)?;
                 if pattern.next() != Some(')') {
                     return Err("a group without an end".into());
                 }
@@ -179,7 +211,7 @@ fn requests(pattern: &str) -> Result<Vec<String>, String> {
     // No class has more characters than there are in ASCII.
     for pick in 0..128 {
         let mut rest = body.chars().peekable();
-        all.extend(texts(&mut rest, pick)?);
+        all.extend(texts(&mut rest, pick, 0)?);
         if rest.next().is_some() {
             return Err("a ) without a group".into());
         }
@@ -225,6 +257,21 @@ fn check(template: &str) -> Result<(), String> {
     if locations != LOCATIONS {
         return Err(format!("the locations are {locations:?}"));
     }
+    let mut in_map = false;
+    for line in template.lines().map(str::trim) {
+        if line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with("map ") {
+            in_map = true;
+        } else if in_map {
+            in_map = line != "}";
+        } else if reads_target(line) {
+            return Err(format!("{line:?} reads the target outside a route map"));
+        } else if TARGET_DIRECTIVES.iter().any(|name| line.starts_with(name)) {
+            return Err(format!("{line:?} changes the target"));
+        }
+    }
     let maps = maps(template)?;
     let mut seen = Vec::new();
     for Map {
@@ -233,10 +280,7 @@ fn check(template: &str) -> Result<(), String> {
         lines,
     } in &maps
     {
-        if !source.contains("$request_uri") && !source.contains("$uri") {
-            continue;
-        }
-        if *variable == MEDIA_MAP {
+        if !reads_target(source) || OTHER_MAPS.contains(variable) {
             continue;
         }
         let classes = MAPS.iter().find(|(name, _)| name == variable);
@@ -274,6 +318,28 @@ fn check(template: &str) -> Result<(), String> {
 }
 
 #[test]
+fn only_target_variables_count() {
+    for text in [
+        "$request",
+        "$uri;",
+        "\"$request_method:$request_uri\"",
+        "$arg_x",
+        "($args)",
+    ] {
+        assert!(reads_target(text), "{text}");
+    }
+    for text in [
+        "$request_method",
+        "$http_host",
+        "${PUBLIC_HOST}",
+        "$urix",
+        "no variable",
+    ] {
+        assert!(!reads_target(text), "{text}");
+    }
+}
+
+#[test]
 fn nginx_maps_accept_only_routes_in_the_table() {
     assert_eq!(check(&template()), Ok(()));
 }
@@ -301,6 +367,7 @@ fn a_route_only_nginx_knows_is_found() {
         ("~^POST:/(?:a|b){2}$ 1;", "a repeat of alternatives"),
         ("~^POST:/[^/]$ 1;", "a class it cannot read"),
         ("~^POST:/devices$ $other;", "cannot read"),
+        ("~^POST:/devices|GET:/new$ 1;", "a top-level alternative"),
         ("include more.conf;", "cannot read"),
     ] {
         let changed = template.replace(anchor, &format!("{anchor}    {line}\n"));
@@ -312,6 +379,18 @@ fn a_route_only_nginx_knows_is_found() {
             "map $request_uri $new {\n    default 0;\n}\n",
             "not a known one",
         ),
+        (
+            "map $request $new {\n    default 0;\n}\n",
+            "not a known one",
+        ),
+        ("map $args $new {\n    default 0;\n}\n", "not a known one"),
+        ("map $arg_x $new {\n    default 0;\n}\n", "not a known one"),
+        (
+            "if ($request_uri ~ ^/new$) { return 418; }\n",
+            "outside a route map",
+        ),
+        ("set $target $uri;\n", "outside a route map"),
+        ("rewrite ^/new$ /devices;\n", "changes the target"),
         ("location = /new {\n}\n", "the locations are"),
         ("location /new\n{\n}\n", "the locations are"),
     ] {
