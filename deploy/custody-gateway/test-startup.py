@@ -1,5 +1,6 @@
 """Exercise the deployed gateway entrypoint, route fencing and TLS dispatch."""
 
+from collections import Counter
 import http.client
 import json
 import os
@@ -571,8 +572,9 @@ def verify_route_cases(port, context, fixture):
     nginx = {name: outcome for exception in exceptions.values()
              for name, outcome in exception["nginx"].items()}
     before = len(hits(fixture))
-    reached = []
-    cut = set()
+    # In the order sent: ("reach", line) for a request an upstream must see, and
+    # ("cut", request) for a chunked body cut at 413 that an upstream may see.
+    events = []
     for case in data["cases"]:
         expected = nginx.pop(case["name"], case["expect"])
         status, response, raw = replay(port, context, case)
@@ -581,10 +583,10 @@ def verify_route_cases(port, context, fixture):
             check(status == expected, case, expected, status)
             if status == 413 and case.get("chunked"):
                 # The length shows only while the body streams to the upstream.
-                cut.add(len(reached))
+                events.append(("cut", f"{case['method']} {case['target']}"))
             continue
         check(status == 200, case, expected, status)
-        reached.append(f"{rules['upstream']} {case['method']} {case['target']}")
+        events.append(("reach", f"{rules['upstream']} {case['method']} {case['target']}"))
         # Only the Vault fixture answers with what it received.
         if rules["upstream"] == "vault":
             sent = set(received_headers(json.loads(raw))) - FRAMING_HEADERS
@@ -593,13 +595,71 @@ def verify_route_cases(port, context, fixture):
             check(sent == set(rules["headers"]) - absent, case, sorted(sent))
             check((response.get_all("Set-Cookie") is not None) == rules["set_cookie"], case)
     check(not nginx, "exceptions without a case", sorted(nginx))
-    seen = hits(fixture)[before:]
-    for index, line in enumerate(reached):
-        if index in cut and seen[index:index + 1] != [line]:
-            del seen[index]
-        check(seen[index:index + 1] == [line], "an upstream saw another request", line, seen[index:index + 1])
-    check(len(seen) - len(reached) <= (len(reached) in cut), "a refused request reached an upstream", seen[len(reached):])
+    check_upstream_order(events, hits(fixture)[before:])
     return len(data["cases"])
+
+
+def check_upstream_order(events, seen):
+    """The upstreams saw each request that reached them, in order, and nothing else.
+
+    A chunked body cut at 413 may have reached an upstream first: each such
+    request may appear once, at its place or later, and only as itself.
+    """
+    allowed = Counter()
+    position = 0
+
+    def skip_cut():
+        nonlocal position
+        request = seen[position].split(" ", 1)[-1]
+        if allowed[request] == 0:
+            return False
+        allowed[request] -= 1
+        position += 1
+        return True
+
+    for kind, value in events:
+        if kind == "cut":
+            allowed[value] += 1
+            continue
+        while position < len(seen) and seen[position] != value and skip_cut():
+            pass
+        check(seen[position:position + 1] == [value], "an upstream saw another request",
+              value, seen[position:position + 1])
+        position += 1
+    while position < len(seen) and skip_cut():
+        pass
+    check(position == len(seen), "a refused request reached an upstream", seen[position:])
+
+
+def verify_upstream_order_rule():
+    """check_upstream_order lets each cut request appear once and nothing else."""
+    a, b = "vault POST /a", "vault POST /b"
+    passing = [
+        ([("reach", a), ("reach", b)], [a, b]),
+        ([("cut", "POST /a"), ("reach", b)], [b]),
+        ([("cut", "POST /a"), ("reach", b)], ["vault POST /a", b]),
+        # The cut request is the same request as the next one that passes.
+        ([("cut", "POST /a"), ("reach", a), ("reach", b)], [a, a, b]),
+        ([("cut", "POST /a"), ("cut", "POST /a"), ("reach", b)], [a, a, b]),
+        ([("reach", b), ("cut", "POST /a")], [b, a]),
+    ]
+    failing = [
+        ([("reach", a), ("reach", b)], [b, a]),
+        ([("reach", a)], [a, a]),
+        ([("cut", "POST /a"), ("reach", b)], [a, a, b]),
+        ([("reach", b), ("cut", "POST /a")], [a, b]),
+        ([("cut", "POST /a"), ("reach", b)], ["vault POST /c", b]),
+        ([("reach", a)], []),
+    ]
+    for events, seen in passing:
+        check_upstream_order(events, seen)
+    for events, seen in failing:
+        try:
+            check_upstream_order(events, seen)
+        except AssertionError:
+            continue
+        raise AssertionError(("an upstream order that must fail passed", events, seen))
+    print("Upstream order rule: passed.")
 
 
 def exchange_edge(port, context, hostname, edge_certificate=None):
@@ -695,5 +755,6 @@ def check_routing():
 
 
 if __name__ == "__main__":
+    verify_upstream_order_rule()
     check_startup()
     check_routing()
