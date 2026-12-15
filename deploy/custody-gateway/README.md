@@ -59,7 +59,11 @@ release, so the previous binaries still work. See [docs/upgrade.md](../../docs/u
   the one `public_origin` of the configuration files is also what
   `PUBLIC_HOST` and `PUBLIC_AUTHORITY` of the gateway are derived from.
 - A further browser route goes in as one line in the `$vault_login_route` map
-  (plus its media rule), removed from `$console_route`.
+  (plus its media rule), removed from `$console_route`. Every route is also a
+  row of `ROUTES` in `crates/sinete-core/src/routes.rs`: add it there, then
+  regenerate `route-cases.json` with
+  `SINETE_UPDATE_ROUTE_CASES=1 cargo test -p sinete-core --test routes` and
+  commit it. CI fails when the template, the table or the case file disagree.
 
 ## Local SSO lab
 
