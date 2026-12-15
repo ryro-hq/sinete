@@ -1,5 +1,6 @@
 """Exercise the deployed gateway entrypoint, route fencing and TLS dispatch."""
 
+from collections import Counter
 import http.client
 import json
 import os
@@ -224,6 +225,9 @@ FORGED_HEADERS = [
     "X-Real-IP: 203.0.113.9", "Authorization: Bearer forged", "X-Sinete-Auth-Result: forged",
     "X-Sinete-Client-Address: 203.0.113.77",
 ]
+# What every request of the case file carries besides its own headers.
+REPLAY_HEADERS = [line for line in BROWSER_HEADERS if not line.startswith("Cookie:")] + FORGED_HEADERS
+FRAMING_HEADERS = {"connection", "content-length", "transfer-encoding"}
 # Moved to the Vault: method, exact URI, Content-Type of the request.
 USER_ID = str(uuid4())
 FORM = "application/x-www-form-urlencoded"
@@ -532,6 +536,132 @@ def verify_client_address(gateway, project, fixture):
         check(sent.get("x-sinete-client-address") == client, path, sent, client)
 
 
+def replay(port, context, case):
+    """Send one request of the case file; return status, headers and body."""
+    body = b"x" * case.get("length", 0)
+    lines = [f"{case['method']} {case['target']} HTTP/1.1", f"Host: {case.get('host', HOST)}",
+             "Connection: close", *REPLAY_HEADERS]
+    if "media" in case:
+        lines.append(f"Content-Type: {case['media']}")
+    if "cookie" in case:
+        lines.append(f"Cookie: {case['cookie']}")
+    if case.get("chunked"):
+        lines.append("Transfer-Encoding: chunked")
+        body = b"%x\r\n%s\r\n0\r\n\r\n" % (len(body), body)
+    elif "length" in case:
+        lines.append(f"Content-Length: {len(body)}")
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as connection:
+        with context.wrap_socket(connection, server_hostname=HOST) as encrypted:
+            try:
+                encrypted.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("ascii") + body)
+            except (ConnectionError, ssl.SSLError):
+                pass  # Refused before the whole body was sent; the answer is there.
+            response = http.client.HTTPResponse(encrypted, method=case["method"])
+            response.begin()
+            return response.status, response.msg, response.read()
+
+
+def verify_route_cases(port, context, fixture):
+    """route_cases_agree_with_nginx: NGINX does what the table in sinete-core says.
+
+    Where route-exceptions.json lists a case, NGINX must do what is written there
+    instead, so an exception that stopped being true fails too.
+    """
+    data = json.loads((DIRECTORY / "route-cases.json").read_text(encoding="utf-8"))
+    exceptions = json.loads((DIRECTORY / "route-exceptions.json").read_text(encoding="utf-8"))
+    nginx = {name: outcome for exception in exceptions.values()
+             for name, outcome in exception["nginx"].items()}
+    before = len(hits(fixture))
+    # In the order sent: ("reach", line) for a request an upstream must see, and
+    # ("cut", request) for a chunked body cut at 413 that an upstream may see.
+    events = []
+    for case in data["cases"]:
+        expected = nginx.pop(case["name"], case["expect"])
+        status, response, raw = replay(port, context, case)
+        rules = data["classes"].get(expected)
+        if rules is None:
+            check(status == expected, case, expected, status)
+            if status == 413 and case.get("chunked"):
+                # The length shows only while the body streams to the upstream.
+                events.append(("cut", f"{case['method']} {case['target']}"))
+            continue
+        check(status == 200, case, expected, status)
+        events.append(("reach", f"{rules['upstream']} {case['method']} {case['target']}"))
+        # Only the Vault fixture answers with what it received.
+        if rules["upstream"] == "vault":
+            sent = set(received_headers(json.loads(raw))) - FRAMING_HEADERS
+            absent = {name for name, field in (("content-type", "media"), ("cookie", "cookie"))
+                      if field not in case}
+            check(sent == set(rules["headers"]) - absent, case, sorted(sent))
+            check((response.get_all("Set-Cookie") is not None) == rules["set_cookie"], case)
+    check(not nginx, "exceptions without a case", sorted(nginx))
+    check_upstream_order(events, hits(fixture)[before:])
+    return len(data["cases"])
+
+
+def check_upstream_order(events, seen):
+    """The upstreams saw each request that reached them, in order, and nothing else.
+
+    A chunked body cut at 413 may have reached an upstream first: each such
+    request may appear once, at its place or later, and only as itself.
+    """
+    allowed = Counter()
+    position = 0
+
+    def skip_cut():
+        nonlocal position
+        request = seen[position].split(" ", 1)[-1]
+        if allowed[request] == 0:
+            return False
+        allowed[request] -= 1
+        position += 1
+        return True
+
+    for kind, value in events:
+        if kind == "cut":
+            allowed[value] += 1
+            continue
+        while position < len(seen) and seen[position] != value and skip_cut():
+            pass
+        check(seen[position:position + 1] == [value], "an upstream saw another request",
+              value, seen[position:position + 1])
+        position += 1
+    while position < len(seen) and skip_cut():
+        pass
+    check(position == len(seen), "a refused request reached an upstream", seen[position:])
+
+
+def verify_upstream_order_rule():
+    """check_upstream_order lets each cut request appear once and nothing else."""
+    a, b = "vault POST /a", "vault POST /b"
+    passing = [
+        ([("reach", a), ("reach", b)], [a, b]),
+        ([("cut", "POST /a"), ("reach", b)], [b]),
+        ([("cut", "POST /a"), ("reach", b)], ["vault POST /a", b]),
+        # The cut request is the same request as the next one that passes.
+        ([("cut", "POST /a"), ("reach", a), ("reach", b)], [a, a, b]),
+        ([("cut", "POST /a"), ("cut", "POST /a"), ("reach", b)], [a, a, b]),
+        ([("reach", b), ("cut", "POST /a")], [b, a]),
+    ]
+    failing = [
+        ([("reach", a), ("reach", b)], [b, a]),
+        ([("reach", a)], [a, a]),
+        ([("cut", "POST /a"), ("reach", b)], [a, a, b]),
+        ([("reach", b), ("cut", "POST /a")], [a, b]),
+        ([("cut", "POST /a"), ("reach", b)], ["vault POST /c", b]),
+        ([("reach", a)], []),
+    ]
+    for events, seen in passing:
+        check_upstream_order(events, seen)
+    for events, seen in failing:
+        try:
+            check_upstream_order(events, seen)
+        except AssertionError:
+            continue
+        raise AssertionError(("an upstream order that must fail passed", events, seen))
+    print("Upstream order rule: passed.")
+
+
 def exchange_edge(port, context, hostname, edge_certificate=None):
     with socket.create_connection(("127.0.0.1", port), timeout=3) as connection:
         with context.wrap_socket(connection, server_hostname=hostname) as encrypted:
@@ -613,8 +743,10 @@ def check_routing():
             verify_login_to_vault(port, browser, fixture)
             verify_removed_routes(port, browser, fixture)
             verify_client_address(gateway, project, fixture)
+            cases = verify_route_cases(port, browser, fixture)
 
             print(f"Login routes: {CHECKS} checks passed (Vault routes, removed routes).")
+            print(f"Route table: {cases} requests agree with sinete-core.")
         finally:
             subprocess.run(["docker", "rm", "--force", fixture, gateway],
                            check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -623,5 +755,6 @@ def check_routing():
 
 
 if __name__ == "__main__":
+    verify_upstream_order_rule()
     check_startup()
     check_routing()
