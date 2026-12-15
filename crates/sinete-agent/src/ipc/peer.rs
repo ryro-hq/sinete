@@ -5,7 +5,7 @@
 //! anything the peer says about itself.
 //!
 //! - Linux: `SO_PEERCRED`, read through tokio's safe
-//!   [`UnixStream::peer_cred`](tokio::net::UnixStream::peer_cred).
+//!   `UnixStream::peer_cred`.
 //! - macOS: the demo checks the UID; `MacOsPeerVerifier` rejects every peer
 //!   until production code-signature verification exists.
 //! - Windows: stub, rejects every peer (see `WindowsPeerVerifier`).
