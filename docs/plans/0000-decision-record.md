@@ -1,10 +1,10 @@
 # Decision record for the Vault-centric rewrite
 
-Status: parts A to D proposed; part E (as built) added on 2026-12-06; parts F (the front door, plan 0004) and G (the agent's first run, plan 0005) added on 2026-12-07
+Status: parts A to D proposed; part E (as built) added on 2026-12-06; parts F (the front door, plan 0004) and G (the agent's first run, plan 0005) added on 2026-12-07; part H (the native certificate, plan 0006) added on 2026-12-07
 
 This record lists the decisions that ADRs 0011 to 0014, the protocol draft
 (`docs/protocol/protocol.md`), the plans in this directory and
-`docs/threat-model-v2.md` refer to as P<n>, A<n>, B<n>, C<n>, D<n>, E<n>, F<n> and G<n>. Later parts
+`docs/threat-model-v2.md` refer to as P<n>, A<n>, B<n>, C<n>, D<n>, E<n>, F<n>, G<n> and H<n>. Later parts
 override earlier ones where they differ. Parts A to D are decisions; nothing
 in them is implemented or measured by this record. Part E records what the code
 on `v2` does for the login step (plan 0003) and where it departs from the plan
