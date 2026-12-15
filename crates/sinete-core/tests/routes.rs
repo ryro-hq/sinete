@@ -8,7 +8,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
-use sinete_core::routes::{self, Class, Cookie, Media, Method, ROUTES, Route, Segment, Upstream};
+use sinete_core::routes::{
+    self, Class, Cookie, Media, Method, Query, ROUTES, Route, Segment, Upstream,
+};
 
 const JSON: &str = "application/json";
 const FORM: &str = "application/x-www-form-urlencoded";
@@ -297,18 +299,79 @@ fn sample(route: &Route) -> String {
     let mut path = String::new();
     for segment in route.path {
         path.push('/');
-        match segment {
-            Segment::Lit(literal) => path.push_str(literal),
-            Segment::HexUuid | Segment::Uuid => path.push_str(UUID),
-            Segment::Token { min, .. } => path.push_str(&"A".repeat(*min)),
-            Segment::Digest64 => path.push_str(&"a".repeat(64)),
-            Segment::Platform => path.push_str("linux_x86-64"),
-        }
+        path.push_str(&sample_segment(*segment));
     }
     if path.is_empty() {
         String::from("/")
     } else {
         path
+    }
+}
+
+/// Other texts a variable segment accepts, at the edges of its grammar. A
+/// gateway pattern narrower than the table's fails on one of them.
+fn variants(segment: Segment) -> Vec<(&'static str, String)> {
+    const BASE64URL: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let cycle = |alphabet: &str, length: usize| alphabet.chars().cycle().take(length).collect();
+    match segment {
+        Segment::Lit(_) => Vec::new(),
+        Segment::HexUuid => vec![
+            ("upper case", UUID.to_uppercase()),
+            ("one digit", String::from("7")),
+            ("one hyphen", String::from("-")),
+            ("every character", String::from("0123456789abcdefABCDEF-")),
+        ],
+        Segment::Uuid => vec![
+            ("upper case", UUID.to_uppercase()),
+            (
+                "mixed case",
+                String::from("0198F2C4-5b6d-7E8F-9a0b-1C2D3E4F5a6B"),
+            ),
+        ],
+        Segment::Token { min, max } => vec![
+            ("the shortest", cycle("-_", min)),
+            ("the longest, every character", cycle(BASE64URL, max)),
+        ],
+        Segment::Digest64 => vec![("every digit", "0123456789abcdef".repeat(4))],
+        Segment::Platform => vec![
+            ("one letter", String::from("a")),
+            ("one underscore", String::from("_")),
+            (
+                "every character",
+                String::from("abcdefghijklmnopqrstuvwxyz0123456789_-"),
+            ),
+        ],
+    }
+}
+
+/// The paths of the route with one variable segment in each of its other forms.
+fn variant_samples(route: &Route) -> Vec<(String, String)> {
+    let mut samples = Vec::new();
+    for (index, segment) in route.path.iter().enumerate() {
+        for (what, text) in variants(*segment) {
+            let mut path = String::new();
+            for (at, other) in route.path.iter().enumerate() {
+                path.push('/');
+                if at == index {
+                    path.push_str(&text);
+                } else {
+                    path.push_str(&sample_segment(*other));
+                }
+            }
+            samples.push((format!("segment {} {what}", index + 1), path));
+        }
+    }
+    samples
+}
+
+/// The text `sample` puts for a segment.
+fn sample_segment(segment: Segment) -> String {
+    match segment {
+        Segment::Lit(literal) => literal.to_owned(),
+        Segment::HexUuid | Segment::Uuid => UUID.to_owned(),
+        Segment::Token { min, .. } => "A".repeat(min),
+        Segment::Digest64 => "a".repeat(64),
+        Segment::Platform => String::from("linux_x86-64"),
     }
 }
 
@@ -663,6 +726,17 @@ fn route_cases() -> Value {
             let method = method.as_str();
             for (what, target) in near_targets(&path) {
                 cases.add_target(&format!("{}: {method}, {what}", route.id), method, &target);
+            }
+            for (what, target) in variant_samples(route) {
+                cases.add_target(&format!("{}: {method}, {what}", route.id), method, &target);
+            }
+            if let Query::Notice(values) = route.query {
+                let near = ["", "other", "approved&notice=approved"];
+                for value in values.iter().chain(&near) {
+                    let target = format!("{path}?notice={value}");
+                    let name = format!("{}: {method}, notice={value}", route.id);
+                    cases.add_target(&name, method, &target);
+                }
             }
         }
     }
