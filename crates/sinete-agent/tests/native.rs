@@ -14,7 +14,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use sinete_agent::ipc::codec;
 use sinete_agent::ipc::protocol::{
-    ConfirmUseAnswer, Event, NativeInfo, NativeState, SessionEndReason,
+    ConfirmUseAnswer, Event, NativeInfo, NativeInstallProblem, NativeState, Response, ServerFrame,
+    SessionEndReason,
 };
 use sinete_agent::native::BoxFuture;
 use sinete_agent::native::{
@@ -311,14 +312,133 @@ async fn sync_installs_adds_replaces_and_removes_to_match_the_list() {
     harness.native.sync_now().await.unwrap();
     assert_eq!(harness.installer.ids(), ids(&["a2", "c1"]));
     let info = harness.native.info();
-    assert!(
-        info.certificates
-            .iter()
-            .any(|info| info.id.0 == "d1" && !info.installed)
-    );
+    assert!(info.certificates.iter().any(|info| info.id.0 == "d1"
+        && !info.installed
+        && info.problem == Some(NativeInstallProblem::Failed)));
     harness.installer.refuse_changes(false);
     harness.native.sync_now().await.unwrap();
     assert_eq!(harness.installer.ids(), ids(&["a2", "c1", "d1"]));
+    // Installed, or not ready and so never tried: nothing to explain.
+    assert!(
+        harness
+            .native
+            .info()
+            .certificates
+            .iter()
+            .all(|info| info.problem.is_none())
+    );
+}
+
+/// The person already had the organization's certificate on the computer,
+/// with a key of their own. The store refuses to replace it; the app used to
+/// show it as "installing" for as long as it ran, and the log said nothing.
+#[tokio::test]
+async fn a_certificate_the_computer_already_holds_is_named_left_alone_and_logged_once() {
+    let logs = logs::capture();
+    let held = cert("held-1", "HELD-ON-THIS-COMPUTER", true);
+    let leaf = STANDARD.decode(&held.chain[0]).unwrap();
+    let harness = Harness::start(list(true, vec![cert("a1", "ACME", true)])).await;
+    harness.installer.hold_local_copy(&leaf, true);
+    harness
+        .vault
+        .answer(Ok(list(true, vec![cert("a1", "ACME", true), held.clone()])));
+
+    assert_eq!(
+        harness.native.sync_now().await.unwrap(),
+        SyncReport::default()
+    );
+    // The other certificate is not held back by it.
+    assert_eq!(harness.installer.ids(), ids(&["a1"]));
+    let info = harness.native.info();
+    assert_eq!(info.state, NativeState::Ready);
+    let seen: Vec<_> = info
+        .certificates
+        .iter()
+        .map(|info| (info.id.0.as_str(), info.installed, info.problem))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("a1", true, None),
+            ("held-1", false, Some(NativeInstallProblem::LocalCopy)),
+        ]
+    );
+    for frame in [
+        ServerFrame::reply(1, Response::Native(info.clone())),
+        ServerFrame::event(Event::NativeChanged(info.clone())),
+    ] {
+        let body = codec::encode(&frame).unwrap();
+        assert!(
+            std::str::from_utf8(&body)
+                .unwrap()
+                .contains(r#""problem":"local_copy""#)
+        );
+        assert_eq!(codec::decode_server(&body).unwrap(), frame);
+    }
+    // It is not offered for a signature, and the record names only what
+    // the agent put in the store.
+    let offered: Vec<String> = harness
+        .native
+        .certificates()
+        .into_iter()
+        .map(|certificate| certificate.id)
+        .collect();
+    assert_eq!(offered, ids(&["a1"]));
+    assert_eq!(
+        Record::new(harness.dir.path()).read(),
+        BTreeSet::from(["a1".to_owned()])
+    );
+
+    // Every later look finds the same thing and says it once.
+    harness.native.sync_now().await.unwrap();
+    harness.native.sync_now().await.unwrap();
+    assert_eq!(harness.native.info(), info);
+    let text = logs.text();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("HELD-ON-THIS-COMPUTER"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("WARN"), "{lines:?}");
+    assert!(lines[0].contains("outside Sinete"), "{lines:?}");
+    secrets::assert_absent("the log line", lines[0], &held.chain);
+
+    harness.installer.refuse_changes(true);
+    harness.native.sync_now().await.unwrap();
+    harness.native.sync_now().await.unwrap();
+    assert_eq!(
+        harness.native.info().certificates[1].problem,
+        Some(NativeInstallProblem::Failed)
+    );
+    assert_eq!(
+        logs.text()
+            .lines()
+            .filter(|line| line.contains(&held.label))
+            .count(),
+        2
+    );
+    harness.installer.refuse_changes(false);
+
+    // The next sync can install the certificate once the conflict is resolved.
+    harness.installer.hold_local_copy(&leaf, false);
+    let report = harness.native.sync_now().await.unwrap();
+    assert_eq!(
+        report,
+        SyncReport {
+            added: 1,
+            replaced: 0,
+            removed: 0
+        }
+    );
+    assert_eq!(harness.installer.ids(), ids(&["a1", "held-1"]));
+    assert!(
+        harness
+            .native
+            .info()
+            .certificates
+            .iter()
+            .all(|info| info.installed && info.problem.is_none())
+    );
 }
 
 #[tokio::test]
@@ -1219,6 +1339,7 @@ async fn an_id_stays_recorded_until_its_leftover_is_really_gone() {
 
 #[tokio::test]
 async fn nothing_is_installed_when_the_record_cannot_be_written() {
+    let logs = logs::capture();
     let dir = TempDir::new("native-norecord");
     // A folder inside a regular file: the record cannot be created.
     let blocker = dir.path().join("blocker");
@@ -1235,7 +1356,7 @@ async fn nothing_is_installed_when_the_record_cannot_be_written() {
         },
         Confirm::new(events),
     );
-    let vault = FakeVault::new(list(true, vec![cert("cert-1", "ACME", true)]));
+    let vault = FakeVault::new(list(true, vec![cert("cert-1", "UNWRITABLE-RECORD", true)]));
     native.begin(Arc::clone(&vault) as Arc<dyn NativeVault>, Arc::new(|_| {}));
     wait::until("the first look to finish", || {
         native.info().state == NativeState::Ready
@@ -1243,6 +1364,22 @@ async fn nothing_is_installed_when_the_record_cannot_be_written() {
     .await;
     assert!(installer.ids().is_empty());
     assert!(native.certificates().is_empty());
+    // The app is told, instead of a certificate "on its way" forever.
+    let info = native.info();
+    assert_eq!(info.certificates.len(), 1);
+    assert!(!info.certificates[0].installed);
+    assert_eq!(
+        info.certificates[0].problem,
+        Some(NativeInstallProblem::Failed)
+    );
+    native.sync_now().await.unwrap();
+    let log = logs.text();
+    let warnings: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("cannot write the record"))
+        .collect();
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("UNWRITABLE-RECORD"));
     native.end().unwrap();
 }
 

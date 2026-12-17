@@ -92,6 +92,11 @@ pub enum StoreError {
     /// The store refused a change, or the certificate is not valid.
     #[error("the certificate store refused the change")]
     Change,
+    /// The same certificate is already in `CurrentUser\My` and is not ours:
+    /// it is bound to another provider's key, or to none. It is left as it
+    /// is, so the person keeps the key they had.
+    #[error("the personal store already contains this certificate outside Sinete")]
+    Occupied,
     /// A failed installation could not be fully rolled back.
     #[error("cannot roll back the certificate store changes")]
     Rollback,
@@ -463,7 +468,9 @@ fn install_leaf(
             return Ok(true);
         }
         let Some((_, previous_id)) = key_provider(existing).filter(|(p, _)| is_ours(p)) else {
-            return Err(StoreError::Change);
+            // Somebody else's entry: replacing it would lose the person's
+            // own key binding, and the store holds a certificate once.
+            return Err(StoreError::Occupied);
         };
         let previous_name = get_bytes(existing, CERT_FRIENDLY_NAME_PROP_ID);
         // SAFETY: existing is live and the duplicate adds one owned reference.
@@ -531,8 +538,9 @@ impl CertificateStore {
     /// # Errors
     ///
     /// [`StoreError::Change`] if the id or the chain is not valid or a
-    /// store refuses. [`StoreError::Rollback`] if a partial install cannot
-    /// be fully undone.
+    /// store refuses. [`StoreError::Occupied`] if the same certificate is
+    /// already in `CurrentUser\My` and is not ours; nothing is changed.
+    /// [`StoreError::Rollback`] if a partial install cannot be fully undone.
     pub fn install(&self, id: &str, label: &str, chain: &[Vec<u8>]) -> Result<(), StoreError> {
         let (leaf, intermediates) = chain.split_first().ok_or(StoreError::Change)?;
         if !valid_id(id) || chain.iter().any(Vec::is_empty) {
@@ -641,12 +649,12 @@ pub(crate) fn intermediate_present(der: &[u8]) -> bool {
 }
 
 #[cfg(test)]
-pub(crate) fn with_foreign_leaf(der: &[u8], check: impl FnOnce()) {
+pub(crate) fn with_foreign_leaf(der: &[u8], binding: Option<(&str, &str)>, check: impl FnOnce()) {
     let my = Store::open("MY").unwrap();
     let foreign = Context::from_der(der).unwrap();
-    let provider = "Microsoft Software Key Storage Provider";
-    let container = "Existing local key";
-    set_key_provider(foreign.0, provider, container).unwrap();
+    if let Some((provider, container)) = binding {
+        set_key_provider(foreign.0, provider, container).unwrap();
+    }
     let _added = foreign.add_to(&my).unwrap();
     check();
     let mut found = false;
@@ -654,7 +662,7 @@ pub(crate) fn with_foreign_leaf(der: &[u8], check: impl FnOnce()) {
         if encoded(context) == der {
             assert_eq!(
                 key_provider(context),
-                Some((provider.to_owned(), container.to_owned()))
+                binding.map(|(provider, container)| (provider.to_owned(), container.to_owned()))
             );
             delete(context).unwrap();
             found = true;

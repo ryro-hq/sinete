@@ -5,7 +5,7 @@
 //! - [`codec`]: length-prefixed JSON framing with a size limit.
 //! - [`peer`]: OS-level authentication of the connecting process.
 //! - [`paths`]: socket location and directory permissions.
-//! - [`client`]: the app side of the channel.
+//! - On Unix, the `client` module implements the app side of the channel.
 
 pub mod codec;
 mod error;

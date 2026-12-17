@@ -309,6 +309,22 @@ pub enum NativeState {
     ComponentMissing,
 }
 
+/// Why a certificate the person may use is not in the operating system's
+/// store. The agent looks again at every list, so each of these ends by
+/// itself once its cause is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeInstallProblem {
+    /// The same certificate is already in the person's store outside Sinete,
+    /// with or without a key binding. The agent preserves that entry.
+    LocalCopy,
+    /// The certificate could not be put in the store: the operating system
+    /// refused it, the agent could not record it, or it cannot be used here
+    /// (a chain that cannot be read, or past its end by this computer's
+    /// clock).
+    Failed,
+}
+
 /// One certificate of the native list, for the app's screen.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -324,6 +340,10 @@ pub struct NativeCertificateInfo {
     pub ready: bool,
     /// Whether it is in the operating system's store now.
     pub installed: bool,
+    /// Why a ready certificate is not installed. `None` when it is
+    /// installed, and when it is not ready (nothing was tried).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<NativeInstallProblem>,
 }
 
 /// What the native store holds: the answer to [`Request::NativeStatus`] and

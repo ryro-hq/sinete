@@ -1153,9 +1153,10 @@ fn remember(
 mod tests {
     use super::*;
     use crate::client::CallFuture;
+    use crate::screens::Tone;
     use sinete_agent::ipc::protocol::{
         CertificateKind, CertificateSummary, ConfirmRequest, ErrorCode, NativeCertificateInfo,
-        NativeState, NoticeLevel, PickRequestId, ProgramInfo, UserInfo,
+        NativeInstallProblem, NativeState, NoticeLevel, PickRequestId, ProgramInfo, UserInfo,
     };
     use sinete_agent::portal::{self, Portal, TOKEN_PREFIX};
     use sinete_agent_testkit::{
@@ -2274,6 +2275,16 @@ mod tests {
             not_after_unix: 1_798_718_400,
             ready,
             installed,
+            // What the agent reports for a ready certificate it could not
+            // install; the tests of each cause set their own.
+            problem: (ready && !installed).then_some(NativeInstallProblem::Failed),
+        }
+    }
+
+    fn native_cert_held_locally(id: &str, label: &str) -> NativeCertificateInfo {
+        NativeCertificateInfo {
+            problem: Some(NativeInstallProblem::LocalCopy),
+            ..native_cert(id, label, true, false)
         }
     }
 
@@ -2327,19 +2338,16 @@ mod tests {
                 ("Contador e-CPF", "válido até 31/12/2026"),
             ]
         );
-        let statuses: Vec<_> = page
-            .certificates
-            .iter()
-            .filter_map(|c| c.status.as_ref().map(|(text, _)| text.as_str()))
-            .collect();
+        let statuses: Vec<_> = page.certificates.iter().map(|c| c.status.0).collect();
         assert_eq!(
             statuses,
             [
                 s.native_cert_installed,
-                s.native_cert_installing,
+                s.native_cert_failed,
                 s.native_cert_confirm
             ]
         );
+        assert_eq!(page.certificates[1].hint, Some(s.native_failed_hint));
         assert!(page.empty.is_none());
         let _ = app.view();
         // The same page in the other languages, and without certificates.
@@ -2348,6 +2356,43 @@ mod tests {
             let _ = app.update(Message::SetLanguage(lang));
             let page = app.released(Instant::now());
             assert_eq!(page.empty, Some(lang.strings().native_certs_none));
+            let _ = app.view();
+        }
+    }
+
+    #[test]
+    fn each_install_problem_shows_its_own_next_step_in_every_language() {
+        for lang in Lang::ALL {
+            let s = lang.strings();
+            let mut app = released_app(native_info(
+                NativeState::Ready,
+                vec![
+                    native_cert("a", "A", true, true),
+                    native_cert_held_locally("b", "B"),
+                    native_cert("c", "C", true, false),
+                ],
+            ));
+            let _ = app.update(Message::SetLanguage(lang));
+            let page = app.released(Instant::now());
+            let lines: Vec<_> = page
+                .certificates
+                .iter()
+                .map(|c| (c.status, c.hint))
+                .collect();
+            assert_eq!(
+                lines,
+                [
+                    ((s.native_cert_installed, Tone::Ok), None),
+                    (
+                        (s.native_cert_local_copy, Tone::Warn),
+                        Some(s.native_local_copy_hint)
+                    ),
+                    (
+                        (s.native_cert_failed, Tone::Bad),
+                        Some(s.native_failed_hint)
+                    ),
+                ]
+            );
             let _ = app.view();
         }
     }
