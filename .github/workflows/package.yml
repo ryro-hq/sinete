@@ -109,7 +109,7 @@ jobs:
 
       # cargo-auditable embeds the dependency list in the binary, so scanners
       # (Trivy, Syft, cargo audit bin) can read it later.
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: cargo-auditable@0.7.7
 
@@ -373,7 +373,7 @@ jobs:
 
       - name: Sign and timestamp the Windows payload (SignPath)
         if: steps.signing.outputs.configured == 'true'
-        uses: SignPath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
+        uses: SignPath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
@@ -408,7 +408,7 @@ jobs:
 
       - name: Sign and timestamp the MSI (SignPath)
         if: steps.signing.outputs.configured == 'true'
-        uses: SignPath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
+        uses: SignPath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
