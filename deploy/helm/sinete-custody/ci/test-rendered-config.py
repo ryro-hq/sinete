@@ -239,6 +239,11 @@ def check_gateway(data, chart_template, compose_template):
         assert template == compose.read()
     rendered = resources["ConfigMap", "sinete-custody-gateway"]["data"]["default.conf.template"]
     assert rendered.strip() == template.strip()
+    vault_upstream = template.split("upstream custody_vault {")[1].split("\n}\n")[0]
+    console_upstream = template.split("upstream custody_console {")[1].split("\n}\n")[0]
+    assert re.findall(r"^\s*keepalive\s+([^;]+);", vault_upstream, re.M) == ["0"]
+    assert "keepalive" not in console_upstream
+    assert re.findall(r"^\s*proxy_next_upstream\s+([^;]+);", template, re.M) == ["off"]
     assert "LOGIN_UPSTREAM" not in template and "console_login_route" not in template
     assert "~^POST:/auth/oidc/login$" in template
     container = pod_of(resources, "gateway")["containers"][0]

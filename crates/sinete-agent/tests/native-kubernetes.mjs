@@ -5,6 +5,7 @@ import { constants, createHash, randomBytes, verify, X509Certificate } from 'nod
 import { appendFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { waitFor } from './kube-fixture.mjs';
+import { attributeVaultRequest } from './kube-vault-flows.mjs';
 
 const sha = bytes => createHash('sha256').update(bytes).digest();
 const program = { path: 'fixture/kubernetes', sha256: sha('synthetic program').toString('hex'), publisher: 'Synthetic fixture' };
@@ -109,6 +110,132 @@ export function summarizeFaultFailures(requests, withdrawalObservedMs) {
   };
 }
 
+export function summarizeKeepalive(healthy, fault, withdrawal) {
+  const latency = healthy.map(sample => sample.ended_ms - sample.started_ms).sort((a, b) => a - b);
+  const percentile = p => latency[Math.ceil(latency.length * p) - 1] ?? null;
+  const failures = summarizeFaultFailures(fault, withdrawal);
+  return {
+    healthy_requests: healthy.length,
+    healthy_upstream_tls_handshakes: healthy.filter(sample => sample.confirmed_tls_handshake).length,
+    healthy_latency_ms_p50: percentile(0.5),
+    healthy_latency_ms_p95: percentile(0.95),
+    ...failures,
+    failures_started_after_withdrawal: fault.filter(sample => sample.status !== 200 && sample.started_ms >= withdrawal).length,
+    last_failure_completion_after_withdrawal_ms: failures.non_success_after_withdrawal
+      ? failures.last_non_success_ms - withdrawal : null,
+  };
+}
+
+async function compareVaultKeepalive({ cluster, check, same, phase, sign, audit, getHealthyVaults }) {
+  const modes = await cluster.gatewayKeepaliveBaseline();
+  // Allow kube-proxy a short interval after the API observer, then demand
+  // successful signs throughout the rest of a fixed window without DB recovery.
+  const convergenceMs = 3000;
+  const observationMs = 9000;
+  let target;
+  for (const mode of ['baseline', 'candidate']) {
+    const scenario = `vault-keepalive-${mode}`;
+    phase(scenario);
+    await modes[mode]();
+    const peers = await getHealthyVaults();
+    const byIp = new Map(peers.map(pod => [pod.status.podIP, name(pod)]));
+    const [warm, cold] = await cluster.getReady('gateway');
+    check(warm && cold, 'both new gateway Pods are ready');
+    const warmForward = await cluster.forward(name(warm), 8443);
+    try {
+      const coldForward = await cluster.forward(name(cold), 8443);
+      try {
+        await experiment(cluster, scenario, 'vault', async ({ at, emit, snapshots }) => {
+          const tracked = async (gateway, port, path) => {
+            const read = await cluster.vaultFlowReader(gateway);
+            let before = await read();
+            same(before.length, 0, 'an isolated gateway has not opened a Vault connection yet');
+            return async () => {
+              const result = await sign(port, at, emit, path);
+              const after = await read();
+              const trace = attributeVaultRequest(before, after, result.status, byIp);
+              before = after;
+              emit('vault-flow', { path, gateway_pod: name(gateway), started_ms: result.started_ms, status: result.status, ...trace });
+              return { ...result, ...trace };
+            };
+          };
+          const warmSign = await tracked(warm, warmForward.port, 'warm-gateway');
+          const coldSign = await tracked(cold, coldForward.port, 'cold-gateway-first-use');
+          const healthy = [];
+          for (let i = 0; i < 12; i++) {
+            const result = await warmSign();
+            same(result.status, 200, 'both Vaults have DB access during healthy sampling');
+            healthy.push(result);
+            await sleep(250);
+          }
+          const warmed = healthy.at(-1);
+          if (mode === 'baseline') {
+            target = peers.find(pod => name(pod) === warmed.vault_pod);
+            same(warmed.upstream_connection, 'reused', 'baseline must actually reuse a Vault connection');
+          }
+          check(peers.some(pod => pod.metadata.uid === target?.metadata.uid), 'the same live Vault can be faulted in both arms');
+          const survivor = peers.find(pod => pod.metadata.uid !== target.metadata.uid);
+          const faultStart = at();
+          emit('mark', { name: 'fault-start', target: name(target), survivor: name(survivor) });
+          const stop = sampler(warmSign, 750);
+          let fault;
+          let fresh;
+          let withdrawal;
+          try {
+            await cluster.cutDatabase(target.status.podIP);
+            withdrawal = await waitFor('the affected Vault endpoint to withdraw while its peer stays ready', () =>
+              snapshots.find(row => !readyNames(row.endpoints).includes(name(target))
+                && readyNames(row.endpoints).includes(name(survivor))));
+            emit('mark', { name: 'endpoint-withdrawn', observed_ms: withdrawal.at_ms });
+            await sleep(Math.max(0, withdrawal.at_ms + convergenceMs - at()));
+            fresh = await coldSign();
+            await sleep(Math.max(0, withdrawal.at_ms + observationMs - at()));
+          } finally {
+            try {
+              fault = await stop();
+            } finally {
+              await cluster.restoreDatabase();
+              emit('mark', { name: 'database-restored' });
+            }
+          }
+          emit('summary', {
+            endpoint_withdrawal_observed_ms: withdrawal.at_ms,
+            post_withdrawal_sample_ms: observationMs, convergence_budget_ms: convergenceMs,
+            ...summarizeKeepalive(healthy, fault, withdrawal.at_ms),
+          });
+          audit([...healthy, ...fault, fresh], emit);
+          check(snapshots.filter(row => row.at_ms >= faultStart).every(row => {
+            const pod = row.pods.find(p => p.name === name(target));
+            return pod && !pod.terminating && pod.restarts === 0 && readyNames(row.endpoints).includes(name(survivor));
+          }), 'the fault left the target running and the peer ready');
+          same(fresh.status, 200, 'a previously untouched gateway signs before database recovery');
+          same(fresh.vault_pod, name(survivor), 'the fresh request reaches the surviving Vault');
+          check(fresh.confirmed_tls_handshake, 'the fresh request completes a new Vault TLS handshake');
+          const converged = fault.filter(sample => sample.started_ms >= withdrawal.at_ms + convergenceMs);
+          check(converged.length >= 3, 'the warm gateway was sampled repeatedly after the convergence budget');
+          if (mode === 'baseline') {
+            check(converged.some(sample => sample.started_ms >= fresh.ended_ms
+              && sample.status === 503 && sample.vault_pod === name(target)
+              && sample.upstream_flow === warmed.upstream_flow && sample.upstream_connection === 'reused'),
+              'the baseline reuses its original socket to the withdrawn Vault after a fresh gateway could reach its peer');
+          } else {
+            check([...healthy, ...fault].every(sample => sample.upstream_connection !== 'reused'),
+              'the mitigation never routes via a cached connection');
+            check(healthy.every(sample => sample.confirmed_tls_handshake), 'every healthy signing POST opens Vault TLS');
+            check(converged.every(sample => sample.status === 200 && sample.vault_pod === name(survivor)
+              && sample.confirmed_tls_handshake), 'after convergence the same gateway signs on the survivor without a restart or replay');
+          }
+        });
+      } finally {
+        coldForward.stop();
+      }
+    } finally {
+      warmForward.stop();
+    }
+    await getHealthyVaults();
+  }
+}
+
 export async function qualifyKube(lab) {
   const { cluster, check, same, phase, nativeSign, list, ledgerEvents, memberSession, pairingPage,
     pairAndRelease, selected, main, warmGateway, warmPort } = lab;
@@ -131,13 +258,18 @@ export async function qualifyKube(lab) {
     return { ...result, digest: sha(digest).toString('hex') };
   };
   const audit = (requests, emit) => {
-    const ledger = new Map(ledgerEvents().filter(event => event.attributes.device === main.device)
-      .map(event => [event.attributes.digest_sha256, event.seq]));
+    const ledger = new Map();
+    for (const event of ledgerEvents().filter(event => event.attributes.device === main.device)) {
+      const digest = event.attributes.digest_sha256;
+      ledger.set(digest, [...(ledger.get(digest) ?? []), event.seq]);
+    }
     const receipts = requests.filter(request => request.status === 200);
     check(receipts.length > 0, 'scenario observed a successful native request');
     same(new Set(receipts.map(result => result.seq)).size, receipts.length, 'no shared or replayed receipts');
-    for (const result of receipts) {
-      same(ledger.get(result.digest), result.seq, 'the successful native receipt names the committed event');
+    for (const result of requests) {
+      const matches = ledger.get(result.digest) ?? [];
+      check(matches.length <= 1, 'a signing POST has at most one committed use event');
+      if (result.status === 200) same(matches[0], result.seq, 'the successful native receipt names the committed event');
     }
     emit('summary', {
       native: requests.reduce((byCode, { status }) => ({ ...byCode, [status]: (byCode[status] ?? 0) + 1 }), {}),
@@ -305,6 +437,7 @@ export async function qualifyKube(lab) {
       if (replicas === 2) same(failures.length, 0, 'the two-Console rollout did not interrupt sampled browser requests');
     });
   }
+  await compareVaultKeepalive({ cluster, check, same, phase, sign: signed, audit, getHealthyVaults });
   await cluster.verify();
   console.log('PASS verified native sign receipts, the complete ledger and real Custody Helm rollouts');
 }

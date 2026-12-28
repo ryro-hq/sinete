@@ -7,6 +7,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
+import { parseVaultFlows } from './kube-vault-flows.mjs';
 
 const exec = promisify(execFile);
 const postgresImage = 'postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328';
@@ -245,8 +246,42 @@ export function createKubeLab({ context, namespace, image, repository, scratch, 
       WHERE datname='sinete' AND client_addr IS NOT NULL ${filter}`);
   }
 
+  async function gatewayKeepaliveBaseline() {
+    const gateway = service('gateway');
+    const data = (await get('configmap', gateway)).data;
+    const config = data['default.conf.template'];
+    const directive = '    keepalive 0;\n';
+    assert.equal(config.split(directive).length, 2, 'remove exactly the Vault keepalive override');
+    const baseline = gateway + '-baseline';
+    create({ apiVersion: 'v1', kind: 'ConfigMap', metadata: meta(baseline), immutable: true,
+      data: { ...data, 'default.conf.template': config.replace(directive, '') } });
+    const apply = async name => {
+      // Switch between two ConfigMaps so the new Pods cannot start with an
+      // old template from a cached projection. Nothing but NGINX rolls.
+      run(['patch', 'deployment', gateway, '--type=strategic', '--patch-file=/dev/stdin'], {
+        input: JSON.stringify({ spec: { template: { spec: {
+          volumes: [{ name: 'config', configMap: { name } }],
+        } } } }),
+      });
+      await rollStatus('gateway');
+    };
+    return { baseline: () => apply(baseline), candidate: () => apply(gateway) };
+  }
+
+  async function vaultFlowReader(gateway) {
+    const vaultServiceIp = (await get('service', service('vault'))).spec.clusterIP;
+    const node = context.slice('kind-'.length) + '-control-plane';
+    assert.equal(gateway.spec.nodeName, node, 'the flow reader requires the single-node kind fixture');
+    return async () => {
+      const { stdout } = await exec('docker', ['exec', node, 'conntrack', '-L', '-f', 'ipv4', '-p', 'tcp',
+        '--orig-src', gateway.status.podIP, '--orig-dst', vaultServiceIp, '--dport', '7445', '-o', 'id'], { timeout: 5000 });
+      return parseVaultFlows(stdout);
+    };
+  }
+
   return {
     install, forward, browserPort, sql, pods, endpoints, getReady, rollStatus, deletePod, cutDatabase, adminGroup,
+    gatewayKeepaliveBaseline, vaultFlowReader,
     restoreDatabase: () => hba(auth),
     rolloutConsole: (replicas, revision) => helm('lab', '--set', `console.replicas=${replicas}`,
       '--set-string', `console.secretRevision=${revision}`),

@@ -34,7 +34,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check the native timing summary
+      - name: Check native timing and Vault flow attribution
         run: node --test crates/sinete-agent/tests/native-kubernetes.test.mjs
       - uses: helm/kind-action@ef37e7f390d99f746eb8b610417061a60e82a6cc # v1.14.0
         with:
@@ -63,12 +63,12 @@ jobs:
         run: |
           docker build --tag sinete-custody-lab:ci .
           kind load docker-image --name sinete-qualification sinete-custody-lab:ci
-      - name: Qualify native failure and Console rollouts under Helm
+      - name: Qualify native faults, Vault keepalive and Console rollouts under Helm
         env:
           SINETE_KUBE_CONTEXT: kind-sinete-qualification
           SINETE_KUBE_EVIDENCE: ${{ runner.temp }}/custody-kubernetes.jsonl
         run: node crates/sinete-agent/tests/portal-smoke.mjs --kubernetes sinete-custody-lab:ci
-      - name: Save status, timing and EndpointSlice evidence
+      - name: Save status, timing, flow and EndpointSlice evidence
         if: always()
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:

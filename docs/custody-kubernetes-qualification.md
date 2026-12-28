@@ -76,6 +76,41 @@ was already accepted. A fresh proof requests a **new** audited operation;
 it does not recover the lost response. Treat an ambiguous failure as such
 and do not automatically repeat the signing action.
 
+## Vault upstream keepalive comparison ([#178](https://github.com/ryro-hq/sinete/issues/178))
+
+The fixture runs the single-Vault PostgreSQL fault twice on the same live
+Vault Pod. Both rounds start with new gateway Pods. The baseline uses the
+pinned NGINX default; the candidate uses the chart's Vault-only
+`keepalive 0`. A fixture-only ConfigMap removes just that directive for the
+baseline. Console keepalive, upstream TLS verification and session reuse,
+and `proxy_next_upstream off` are unchanged.
+
+The single IPv4 kind node's `conntrack` table identifies the destination Pod
+behind the Vault Service's DNAT. The fixture isolates 7445 flows by gateway
+Pod and sends at most one signing request at a time per gateway. It checks
+that the warmed baseline reuses the original flow to the withdrawn Vault
+and returns `503` even after the untouched gateway signs on the survivor,
+before PostgreSQL access is restored. On the candidate the same warmed
+gateway must keep signing on the survivor with new connections after a
+three-second allowance from observed withdrawal, sampled over nine seconds
+from withdrawal. This tests Service convergence, not a production SLA.
+
+The JSONL records the selected Vault Pod and flow identity, not packets,
+headers, credentials or audit payloads. The two summaries report the last
+failure completion relative to withdrawal, the count of failures that
+started afterward, and healthy-path p50/p95 end-to-end latency over 12
+sequential requests per arm. A Vault response on a new flow counts as a
+completed TLS handshake (full or resumed, not distinguished). The fixture
+does not count a TCP-only or failed attempt as a completed TLS handshake.
+Every returned signature is verified and matched to its committed receipt.
+
+A shorter `keepalive_time` would still permit reuse during its window.
+Closing on readiness-related `503` would first require a visible response
+from the faulty Vault and does not cover a stuck connection. Turning off
+reuse removes that dependency at the cost of a new TCP connection and TLS
+handshake per Vault request. It does not remove failures before the Service
+stops selecting the Pod, or change the outcome of requests already in flight.
+
 ## Console rollouts ([#158](https://github.com/ryro-hq/sinete/issues/158))
 
 The exercise rolls the chart's one-Console default using `Recreate`, then

@@ -111,6 +111,9 @@ resolver ${NGINX_LOCAL_RESOLVERS} valid=10s;
 upstream custody_vault {
     zone custody_vault 64k;
     server ${VAULT_UPSTREAM} resolve;
+    # Kubernetes selects a Vault Pod for a new TCP connection, not for each
+    # request on a cached connection. Do not pin Vault traffic to withdrawn Pods.
+    keepalive 0;
 }
 
 upstream custody_console {
