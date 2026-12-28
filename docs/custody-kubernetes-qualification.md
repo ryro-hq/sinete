@@ -104,7 +104,9 @@ completed TLS handshake (full or resumed, not distinguished). The fixture
 does not count a TCP-only or failed attempt as a completed TLS handshake.
 Every returned signature is verified and matched to its committed receipt.
 
-A shorter `keepalive_time` would still permit reuse during its window.
+A shorter `keepalive_time` would still permit reuse during its window. The
+pinned NGINX checks that age when returning a connection to the cache, so
+an already cached socket can even carry a request past the configured age.
 Closing on readiness-related `503` would first require a visible response
 from the faulty Vault and does not cover a stuck connection. Turning off
 reuse removes that dependency at the cost of a new TCP connection and TLS

@@ -258,11 +258,8 @@ export function createKubeLab({ context, namespace, image, repository, scratch, 
     const apply = async name => {
       // Switch between two ConfigMaps so the new Pods cannot start with an
       // old template from a cached projection. Nothing but NGINX rolls.
-      run(['patch', 'deployment', gateway, '--type=strategic', '--patch-file=/dev/stdin'], {
-        input: JSON.stringify({ spec: { template: { spec: {
-          volumes: [{ name: 'config', configMap: { name } }],
-        } } } }),
-      });
+      const patch = { spec: { template: { spec: { volumes: [{ name: 'config', configMap: { name } }] } } } };
+      await asyncRun('patch', 'deployment', gateway, '--type=strategic', '--patch', JSON.stringify(patch));
       await rollStatus('gateway');
     };
     return { baseline: () => apply(baseline), candidate: () => apply(gateway) };

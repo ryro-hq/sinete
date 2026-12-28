@@ -1,6 +1,6 @@
 // Real Helm qualification. Poll Pod and EndpointSlice state independently of
-// the HTTPS client. Evidence contains timings/statuses only, not credentials,
-// signatures, digests, or audit payloads.
+// the HTTPS client. Evidence contains timings, outcomes and routing metadata,
+// not credentials, signatures, digests, or audit payloads.
 import { constants, createHash, randomBytes, verify, X509Certificate } from 'node:crypto';
 import { appendFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -177,7 +177,7 @@ async function compareVaultKeepalive({ cluster, check, same, phase, sign, audit,
           const survivor = peers.find(pod => pod.metadata.uid !== target.metadata.uid);
           const faultStart = at();
           emit('mark', { name: 'fault-start', target: name(target), survivor: name(survivor) });
-          const stop = sampler(warmSign, 750);
+          const stop = sampler(warmSign);
           let fault;
           let fresh;
           let withdrawal;
